@@ -167,6 +167,20 @@ pub fn parse_vendor_packet(packet: &[u8]) -> Result<Option<BatteryPacket>, Drive
     }))
 }
 
+/// Computes the timeout for the next interrupt read before `deadline`.
+///
+/// Returns `None` once the deadline has passed. Positive remainders are
+/// rounded up to at least 1 ms: rusb converts durations with
+/// `as_millis()`, so a sub-millisecond remainder would become a zero
+/// timeout, which libusb treats as "block indefinitely".
+fn remaining_read_timeout(deadline: Instant, now: Instant) -> Option<Duration> {
+    let remaining = deadline.checked_duration_since(now)?;
+    if remaining.is_zero() {
+        return None;
+    }
+    Some(remaining.max(Duration::from_millis(1)))
+}
+
 /// USB HID transport for device-driver.
 pub struct UsbTransport {
     pub(crate) handle: DeviceHandle<GlobalContext>,
@@ -241,15 +255,14 @@ impl RegisterInterface for UsbTransport {
                     let deadline = Instant::now() + TIMEOUT_INTERRUPT;
                     let mut buf = [0u8; INTERRUPT_BUFFER_LEN];
                     loop {
-                        let remaining = deadline
-                            .checked_duration_since(Instant::now())
-                            .unwrap_or_default();
-                        if remaining.is_zero() {
+                        let Some(remaining) =
+                            remaining_read_timeout(deadline, Instant::now())
+                        else {
                             // Dongle received no battery packet (mouse is asleep).
                             // Verify that the dongle itself is still connected to USB.
                             self.check_liveness(TIMEOUT_LIVENESS)?;
                             return Err(DriverError::Usb(rusb::Error::Timeout));
-                        }
+                        };
                         let read_len = match self.handle.read_interrupt(
                             ENDPOINT_INTERRUPT_IN,
                             &mut buf,
@@ -364,6 +377,31 @@ mod tests {
         assert_eq!(parse_vendor_packet(&wrong_device).unwrap(), None);
         let impossible_level = [0x03, 0x10, 0x40, 0x01, 42];
         assert_eq!(parse_vendor_packet(&impossible_level).unwrap(), None);
+    }
+
+    #[test]
+    fn sub_millisecond_remainder_rounds_up_to_1ms() {
+        let now = Instant::now();
+        let deadline = now + Duration::from_micros(500);
+        assert_eq!(
+            remaining_read_timeout(deadline, now),
+            Some(Duration::from_millis(1))
+        );
+    }
+
+    #[test]
+    fn past_deadline_has_no_read_timeout() {
+        let now = Instant::now();
+        assert_eq!(remaining_read_timeout(now, now), None);
+        let later = now + Duration::from_millis(10);
+        assert_eq!(
+            remaining_read_timeout(now + Duration::from_millis(5), later),
+            None
+        );
+        assert_eq!(
+            remaining_read_timeout(now + Duration::from_millis(5), now),
+            Some(Duration::from_millis(5))
+        );
     }
 
     #[test]
