@@ -1,6 +1,8 @@
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
+use std::thread::JoinHandle;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 
@@ -132,6 +134,7 @@ pub struct UhidBatteryDevice {
     current_percentage: Arc<AtomicU8>,
     current_charging: Arc<AtomicBool>,
     is_running: Arc<AtomicBool>,
+    reader_thread: Option<JoinHandle<()>>,
 }
 
 impl UhidBatteryDevice {
@@ -213,9 +216,35 @@ impl UhidBatteryDevice {
         let mut write_clone = file.try_clone().map_err(DriverError::Io)?;
 
         // Reply to kernel GET_REPORT requests with current battery capacity and state.
-        std::thread::spawn(move || {
+        // Poll with a timeout so the thread observes shutdown and can be
+        // joined on drop instead of leaking one thread and two file
+        // descriptors per virtual device recreation.
+        let reader_thread = std::thread::spawn(move || {
             let mut buf = [0u8; UHID_EVENT_BUFFER_SIZE];
             while run_clone.load(Ordering::Relaxed) {
+                let mut pfd = libc::pollfd {
+                    fd: read_file.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let rc = unsafe { libc::poll(&mut pfd, 1, 250) };
+                if rc < 0 {
+                    if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    break;
+                }
+                if rc == 0 {
+                    continue;
+                }
+                if pfd.revents & (libc::POLLERR | libc::POLLNVAL | libc::POLLHUP) != 0
+                    && pfd.revents & libc::POLLIN == 0
+                {
+                    break;
+                }
+                if pfd.revents & libc::POLLIN == 0 {
+                    continue;
+                }
                 match read_file.read(&mut buf) {
                     Ok(0) => break,
                     Ok(n) if n >= UHID_EVENT_MIN_BYTES => {
@@ -247,6 +276,7 @@ impl UhidBatteryDevice {
                         }
                     }
                     Ok(_) => {}
+                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
@@ -257,6 +287,7 @@ impl UhidBatteryDevice {
             current_percentage,
             current_charging,
             is_running,
+            reader_thread: Some(reader_thread),
         };
 
         // Send initial report immediately so kernel power supply reflects current state
@@ -300,6 +331,9 @@ impl UhidBatteryDevice {
 impl Drop for UhidBatteryDevice {
     fn drop(&mut self) {
         self.is_running.store(false, Ordering::Relaxed);
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
         let destroy_ev = UhidDestroyEvent {
             event_type: UHID_DESTROY,
         };

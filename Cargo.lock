@@ -130,6 +130,7 @@ name = "attack-shark-r1"
 version = "0.1.0"
 dependencies = [
  "device-driver",
+ "libc",
  "rusb",
 ]
 

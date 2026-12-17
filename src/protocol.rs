@@ -1,6 +1,6 @@
 #[cfg(feature = "polling-rate")]
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use device_driver::{FieldsetMetadata, RegisterInterface, RegisterInterfaceBase};
 use rusb::{DeviceHandle, GlobalContext};
@@ -19,11 +19,24 @@ pub const REGISTER_SLEEP_TIMES: u8 = 0x05;
 pub const REGISTER_POLLING_RATE: u8 = 0x06;
 
 pub const DEVICE_ID_ATTACK_SHARK_R1: u8 = 0x10;
-pub const BATTERY_STATUS_READY: u8 = 0x40;
-pub const BATTERY_FLAG_DISCHARGING: u8 = 0x01;
-pub const BATTERY_FLAG_CHARGING_WIRED: u8 = 0x02;
-pub const BATTERY_FLAG_CHARGING_WIRELESS: u8 = 0x03;
-pub const BATTERY_FLAG_CHARGING_DOCK: u8 = 0x80;
+/// Vendor input reports share EP 0x83. Byte 0 is the report ID, byte 1 the
+/// device ID and byte 2 the event code; only event 0x40 (and the 0x41
+/// variant seen on sibling models) carries battery state:
+/// `[0x03, 0x10, 0x40, state, level]` with level in 1..=10 (tenths).
+/// Event 0x10 is a DPI stage change and 0x50 a command ACK; both must not
+/// be interpreted as battery readings.
+pub const VENDOR_REPORT_ID: u8 = 0x03;
+pub const EVENT_BATTERY: u8 = 0x40;
+pub const EVENT_BATTERY_ALT: u8 = 0x41;
+pub const EVENT_DPI_STAGE: u8 = 0x10;
+pub const EVENT_COMMAND_ACK: u8 = 0x50;
+/// Battery state byte (packet byte 3, verified against official software
+/// handling and multiple independent drivers for this receiver family).
+pub const BATTERY_STATE_DISCHARGING: u8 = 0x01;
+pub const BATTERY_STATE_FULLY_CHARGED: u8 = 0x02;
+pub const BATTERY_STATE_CHARGING: u8 = 0x03;
+pub const BATTERY_STATE_CHARGING_DOCK: u8 = 0x80;
+pub const BATTERY_STATUS_READY: u8 = EVENT_BATTERY;
 pub const BATTERY_MAX_TENTHS: u8 = 10;
 pub const MIN_BATTERY_REPORT_LEN: usize = 5;
 pub const INTERRUPT_BUFFER_LEN: usize = 64;
@@ -102,6 +115,58 @@ impl fmt::Display for PollingRate {
     }
 }
 
+/// Parsed battery fields from a validated vendor battery packet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatteryPacket {
+    pub state: u8,
+    /// Raw level in tenths (0..=10) for the R1.
+    pub level_raw: u8,
+    /// Trailing bytes present in extended 8-byte variants. Not interpreted.
+    pub extra: [u8; 3],
+}
+
+fn debug_log_raw_packet(packet: &[u8]) {
+    if std::env::var_os("ATTACK_SHARK_R1_DEBUG_RAW").is_some() {
+        let hex: Vec<String> = packet.iter().map(|b| format!("{b:02x}")).collect();
+        eprintln!("EP 0x{ENDPOINT_INTERRUPT_IN:02x} len={} {}", packet.len(), hex.join(" "));
+    }
+}
+
+/// Classifies one packet received on the vendor interrupt endpoint.
+///
+/// Returns `Ok(Some(..))` only for a genuine battery packet
+/// `[0x03, 0x10, 0x40, state, level]` with level in tenths. DPI stage
+/// notifications, command ACKs, truncated packets and any other packet
+/// are `Ok(None)` and must be ignored by the caller, never read as a
+/// battery level.
+pub fn parse_vendor_packet(packet: &[u8]) -> Result<Option<BatteryPacket>, DriverError> {
+    debug_log_raw_packet(packet);
+    if packet.len() < MIN_BATTERY_REPORT_LEN {
+        return Ok(None);
+    }
+    let is_battery = packet[0] == VENDOR_REPORT_ID
+        && packet[1] == DEVICE_ID_ATTACK_SHARK_R1
+        && (packet[2] == EVENT_BATTERY || packet[2] == EVENT_BATTERY_ALT);
+    if !is_battery {
+        return Ok(None);
+    }
+    let level_raw = packet[4];
+    if level_raw > BATTERY_MAX_TENTHS {
+        return Ok(None);
+    }
+    let mut extra = [0u8; 3];
+    for (i, slot) in extra.iter_mut().enumerate() {
+        if let Some(byte) = packet.get(5 + i) {
+            *slot = *byte;
+        }
+    }
+    Ok(Some(BatteryPacket {
+        state: packet[3],
+        level_raw,
+        extra,
+    }))
+}
+
 /// USB HID transport for device-driver.
 pub struct UsbTransport {
     pub(crate) handle: DeviceHandle<GlobalContext>,
@@ -170,29 +235,39 @@ impl RegisterInterface for UsbTransport {
         match address {
             REGISTER_BATTERY => {
                 if !self.is_wired {
+                    // The endpoint also carries DPI stage notifications and
+                    // command ACKs. Keep reading until a genuine battery
+                    // packet arrives or the overall deadline expires.
+                    let deadline = Instant::now() + TIMEOUT_INTERRUPT;
                     let mut buf = [0u8; INTERRUPT_BUFFER_LEN];
-                    let read_len = match self.handle.read_interrupt(
-                        ENDPOINT_INTERRUPT_IN,
-                        &mut buf,
-                        TIMEOUT_INTERRUPT,
-                    ) {
-                        Ok(n) => n,
-                        Err(rusb::Error::Timeout) => {
-                            // Dongle received no packet over RF (mouse is asleep).
+                    loop {
+                        let remaining = deadline
+                            .checked_duration_since(Instant::now())
+                            .unwrap_or_default();
+                        if remaining.is_zero() {
+                            // Dongle received no battery packet (mouse is asleep).
                             // Verify that the dongle itself is still connected to USB.
                             self.check_liveness(TIMEOUT_LIVENESS)?;
                             return Err(DriverError::Usb(rusb::Error::Timeout));
                         }
-                        Err(e) => return Err(DriverError::Usb(e)),
-                    };
-                    data.fill(0);
-                    if read_len >= MIN_BATTERY_REPORT_LEN {
-                        let copy_len = read_len.min(data.len());
-                        data[..copy_len].copy_from_slice(&buf[..copy_len]);
-                    } else {
-                        return Err(DriverError::Protocol(format!(
-                            "Expected at least {MIN_BATTERY_REPORT_LEN} bytes on EP 0x{ENDPOINT_INTERRUPT_IN:02x}, got {read_len}"
-                        )));
+                        let read_len = match self.handle.read_interrupt(
+                            ENDPOINT_INTERRUPT_IN,
+                            &mut buf,
+                            remaining,
+                        ) {
+                            Ok(n) => n,
+                            Err(rusb::Error::Timeout) => continue,
+                            Err(e) => return Err(DriverError::Usb(e)),
+                        };
+                        match parse_vendor_packet(&buf[..read_len])? {
+                            Some(_) => {
+                                data.fill(0);
+                                let copy_len = read_len.min(data.len());
+                                data[..copy_len].copy_from_slice(&buf[..copy_len]);
+                                break;
+                            }
+                            None => continue,
+                        }
                     }
                 } else {
                     // Verify that the wired USB mouse is still physically connected.
@@ -200,10 +275,13 @@ impl RegisterInterface for UsbTransport {
 
                     data.fill(0);
                     if data.len() >= MIN_BATTERY_REPORT_LEN {
+                        // Wired mode exposes no battery telemetry on this
+                        // endpoint, so report the known charging state at
+                        // full level instead of inventing a reading.
                         data[0] = REGISTER_BATTERY;
                         data[1] = DEVICE_ID_ATTACK_SHARK_R1;
                         data[2] = BATTERY_STATUS_READY;
-                        data[3] = BATTERY_FLAG_CHARGING_WIRED;
+                        data[3] = BATTERY_STATE_CHARGING;
                         data[4] = BATTERY_MAX_TENTHS;
                     }
                 }
@@ -242,5 +320,55 @@ impl RegisterInterface for UsbTransport {
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_genuine_battery_packet() {
+        let pkt = [0x03, 0x10, 0x40, BATTERY_STATE_FULLY_CHARGED, 10];
+        let parsed = parse_vendor_packet(&pkt).unwrap().unwrap();
+        assert_eq!(parsed.state, BATTERY_STATE_FULLY_CHARGED);
+        assert_eq!(parsed.level_raw, 10);
+    }
+
+    #[test]
+    fn parses_extended_battery_packet() {
+        let pkt = [0x03, 0x10, 0x40, BATTERY_STATE_DISCHARGING, 3, 0, 0, 0];
+        let parsed = parse_vendor_packet(&pkt).unwrap().unwrap();
+        assert_eq!(parsed.level_raw, 3);
+        assert_eq!(parsed.extra, [0, 0, 0]);
+    }
+
+    #[test]
+    fn dpi_stage_packet_is_not_battery() {
+        // [report, device, event DPI, stage, 0x00]: byte 4 was previously
+        // misread as a battery level.
+        let pkt = [0x03, 0x10, EVENT_DPI_STAGE, 3, 0x00];
+        assert_eq!(parse_vendor_packet(&pkt).unwrap(), None);
+    }
+
+    #[test]
+    fn command_ack_packet_is_not_battery() {
+        // ACK byte 4 is the acknowledged report ID, not a level.
+        let pkt = [0x03, 0x10, EVENT_COMMAND_ACK, 0x00, 0x06];
+        assert_eq!(parse_vendor_packet(&pkt).unwrap(), None);
+    }
+
+    #[test]
+    fn wrong_device_or_level_is_not_battery() {
+        let wrong_device = [0x03, 0x55, 0x40, 0x01, 55];
+        assert_eq!(parse_vendor_packet(&wrong_device).unwrap(), None);
+        let impossible_level = [0x03, 0x10, 0x40, 0x01, 42];
+        assert_eq!(parse_vendor_packet(&impossible_level).unwrap(), None);
+    }
+
+    #[test]
+    fn short_packet_is_ignored_not_battery() {
+        assert_eq!(parse_vendor_packet(&[0x03, 0x10, 0x40]).unwrap(), None);
+        assert_eq!(parse_vendor_packet(&[]).unwrap(), None);
     }
 }

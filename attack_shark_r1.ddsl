@@ -15,15 +15,16 @@ device AttackSharkR1Device {
             field header 15:8 -> uint,
             /// Status byte
             field status 23:16 -> uint,
-            /// Protocol flags
+            /// Battery state: 0x01 discharging, 0x02 fully charged,
+            /// 0x03 charging, 0x80 charging dock
             field flags 31:24 -> uint,
-            /// Battery charge raw value (0..10 or 0..100)
+            /// Battery level in tenths (1..=10 = 10%..100%)
             field charge_raw 39:32 -> uint,
-            /// Extra flag byte 1
+            /// Trailing byte 1 (unused)
             field flag1 47:40 -> uint,
-            /// Extra flag byte 2
+            /// Trailing byte 2 (unused)
             field flag2 55:48 -> uint,
-            /// Extra flag byte 3
+            /// Trailing byte 3 (unused)
             field flag3 63:56 -> uint,
         },
     },

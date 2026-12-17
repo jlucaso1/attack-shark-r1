@@ -6,7 +6,7 @@ By default, the build produces a 323 KB daemon that monitors battery level and c
 
 ## Features
 
-- **Battery daemon (default).** Reads battery percentage and charging state every 5 seconds. Updates the kernel power supply interface through `/dev/uhid`.
+- **Battery daemon (default).** Reads battery percentage and charging state every 5 seconds. Updates the kernel power supply interface through `/dev/uhid`. Only genuine battery packets (`03 10 40 state level`) are accepted; DPI stage notifications and command ACKs on the same endpoint are ignored, and a new level must be seen twice in a row before it replaces the published value.
 - **Desktop integration.** Shows up in KDE Plasma system tray and Waybar through their standard UPower backends.
 - **Direct query.** `attack-shark-r1 -query-charge` prints the battery number for shell scripts.
 - **Hardware tuning (optional).** Compile with `--features tuning` to configure DPI stages, polling rate, sleep timers, and debouncing from an INI file.
@@ -46,7 +46,7 @@ KDE Plasma and Waybar read mouse batteries through UPower (`org.freedesktop.UPow
 2. The kernel hid-input subsystem creates `/sys/class/power_supply/hid-...-battery`.
 3. UPower picks up the sysfs device and publishes it on D-Bus.
 4. KDE Plasma displays the battery percentage and charging bolt icon in the system tray. Waybar displays it with its built-in `upower` module.
-5. When the mouse is stationary on wireless, its radio sleeps to save battery. The daemon keeps the last known state active in UPower until the mouse moves again.
+5. When the mouse is stationary on wireless, its radio sleeps to save battery and no battery packets arrive. The daemon keeps the last known state active in UPower until the mouse moves again. Set `ATTACK_SHARK_R1_DEBUG_RAW=1` in the environment to log every packet received on the vendor endpoint for diagnosis.
 
 ### Check UPower device
 
@@ -102,7 +102,7 @@ angle_snap     = false
 
 Hardware reports and registers are defined in [`attack_shark_r1.ddsl`](./attack_shark_r1.ddsl) using the [`device-driver`](https://device-driver.com/) framework:
 
-- Endpoint `0x83`: Battery status (Report ID 3, 8 bytes). Contains device ID, status, flags for charging or discharging, and raw charge value.
+- Endpoint `0x83`: Shared vendor channel. Battery packets are `[0x03, 0x10, 0x40, state, level]` with level in tenths (1..=10) and state `0x01` discharging, `0x02` fully charged, `0x03` charging, `0x80` charging dock. The same endpoint also carries DPI stage notifications (event `0x10`) and command ACKs (event `0x50`), which must not be read as battery levels.
 - Feature Report `0x04`: 6-stage DPI profile and sensor flags (56 bytes).
 - Feature Report `0x05`: Sleep delay, deep sleep, debounce timing, and checksum (15 bytes).
 - Feature Report `0x06`: Polling rate (9 bytes).
