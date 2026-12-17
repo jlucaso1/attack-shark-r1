@@ -16,6 +16,7 @@ config = ["dpi", "polling-rate", "sleep"]
 tuning = ["config"]
 
 [dependencies]
+libc = "0.2"
 rusb = "0.9"
 device-driver = { version = "2.1.1", features = ["macros"] }
 

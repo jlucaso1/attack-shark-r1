@@ -10,9 +10,8 @@ use crate::error::DriverError;
 #[cfg(feature = "polling-rate")]
 use crate::protocol::PollingRate;
 use crate::protocol::{
-    AttackSharkR1Device, UsbTransport, BATTERY_FLAG_CHARGING_DOCK,
-    BATTERY_FLAG_CHARGING_WIRED, BATTERY_FLAG_CHARGING_WIRELESS, PRODUCT_ID_WIRED,
-    PRODUCT_ID_WIRELESS, VENDOR_ID,
+    AttackSharkR1Device, UsbTransport, BATTERY_STATE_CHARGING, BATTERY_STATE_CHARGING_DOCK,
+    BATTERY_STATE_FULLY_CHARGED, PRODUCT_ID_WIRED, PRODUCT_ID_WIRELESS, VENDOR_ID,
 };
 #[cfg(feature = "dpi")]
 use crate::protocol::REGISTER_DPI;
@@ -99,6 +98,61 @@ pub struct BatteryStatus {
     pub report_id: u8,
 }
 
+/// Debounces battery readings before they are published.
+///
+/// The reported level is estimated from battery voltage and flickers
+/// between adjacent tenths near a threshold, which previously made the
+/// desktop percentage bounce (20% -> 30% -> 20%). A new value is only
+/// confirmed after two consecutive readings agree on the same
+/// percentage and charging state. The first reading is confirmed
+/// immediately so a freshly started daemon publishes a value at once.
+#[derive(Debug, Default)]
+pub struct BatteryStatusFilter {
+    confirmed: Option<BatteryStatus>,
+    pending: Option<BatteryStatus>,
+}
+
+impl BatteryStatusFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Feeds one reading. Returns `Some(status)` when a value should be
+    /// published (first reading, or a newly confirmed change).
+    pub fn observe(&mut self, status: BatteryStatus) -> Option<BatteryStatus> {
+        let key = (status.percentage, status.is_charging);
+        let matches = |other: &BatteryStatus| {
+            (other.percentage, other.is_charging) == key
+        };
+        if self.confirmed.as_ref().is_none() {
+            self.confirmed = Some(status.clone());
+            self.pending = None;
+            return Some(status);
+        }
+        if self.confirmed.as_ref().is_some_and(&matches) {
+            self.pending = None;
+            return None;
+        }
+        if self.pending.as_ref().is_some_and(&matches) {
+            self.confirmed = Some(status.clone());
+            self.pending = None;
+            return Some(status);
+        }
+        self.pending = Some(status);
+        None
+    }
+
+    pub fn confirmed(&self) -> Option<&BatteryStatus> {
+        self.confirmed.as_ref()
+    }
+
+    /// Forgets the confirmed state, e.g. after a reconnect.
+    pub fn reset(&mut self) {
+        self.confirmed = None;
+        self.pending = None;
+    }
+}
+
 /// Attack Shark R1 driver.
 pub struct AttackSharkR1 {
     device: AttackSharkR1Device<UsbTransport>,
@@ -147,28 +201,23 @@ impl AttackSharkR1 {
     pub fn get_battery_status(&mut self) -> Result<BatteryStatus, DriverError> {
         let report = self.device.battery_report().read()?;
         let raw = report.charge_raw();
-        // Mouse reports tenths (0..=10) or raw percentage (0..=100)
-        let pct = if raw <= MAX_TENTHS_RAW {
+        let is_wired = self.device.interface().is_wired();
+        let state = report.flags();
+
+        // The R1 reports level in tenths (1..=10). State 0x02 means the
+        // charge is complete, which is always 100% regardless of level.
+        let pct = if state == BATTERY_STATE_FULLY_CHARGED {
+            MAX_PERCENTAGE
+        } else if raw <= MAX_TENTHS_RAW {
             (raw as u16 * PERCENTAGE_TENTHS_SCALE).min(MAX_PERCENTAGE as u16) as u8
         } else {
             raw.min(MAX_PERCENTAGE)
         };
-        let is_wired = self.device.interface().is_wired();
-        let flags = report.flags();
-        let flag1 = report.flag_1();
-        let flag2 = report.flag_2();
-        let flag3 = report.flag_3();
 
+        // Bytes 5..8 are not part of the charging decision; only the
+        // state byte is. Wired connections always charge.
         let is_charging = is_wired
-            || matches!(
-                flags,
-                BATTERY_FLAG_CHARGING_WIRED
-                    | BATTERY_FLAG_CHARGING_WIRELESS
-                    | BATTERY_FLAG_CHARGING_DOCK
-            )
-            || flag1 != 0
-            || flag2 != 0
-            || flag3 != 0;
+            || matches!(state, BATTERY_STATE_CHARGING | BATTERY_STATE_CHARGING_DOCK);
 
         Ok(BatteryStatus {
             percentage: pct,
@@ -176,9 +225,30 @@ impl AttackSharkR1 {
             is_wired,
             raw_charge: raw,
             status_code: report.status(),
-            flags,
+            flags: state,
             report_id: report.report_id(),
         })
+    }
+
+    /// Reads battery status, retrying on timeouts. Battery packets are
+    /// emitted sporadically (the mouse radio sleeps), so a one-shot query
+    /// often has to wait through several empty windows. Each attempt
+    /// waits one interrupt timeout; non-timeout errors abort early.
+    pub fn get_battery_status_retrying(
+        &mut self,
+        max_timeout_retries: usize,
+    ) -> Result<BatteryStatus, DriverError> {
+        let mut last_err = None;
+        for _ in 0..=max_timeout_retries {
+            match self.get_battery_status() {
+                Ok(status) => return Ok(status),
+                Err(DriverError::Usb(rusb::Error::Timeout)) => {
+                    last_err = Some(DriverError::Usb(rusb::Error::Timeout));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+        Err(last_err.unwrap_or(DriverError::Timeout))
     }
 
     /// Sets USB polling rate (125, 250, 500, or 1000 Hz).
@@ -330,5 +400,58 @@ impl AttackSharkR1 {
             config.ripple_control,
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(percentage: u8, is_charging: bool) -> BatteryStatus {
+        BatteryStatus {
+            percentage,
+            is_charging,
+            is_wired: false,
+            raw_charge: percentage / 10,
+            status_code: 0x40,
+            flags: 0x01,
+            report_id: 0x03,
+        }
+    }
+
+    #[test]
+    fn first_reading_is_confirmed_immediately() {
+        let mut filter = BatteryStatusFilter::new();
+        let out = filter.observe(status(100, false));
+        assert_eq!(out.map(|s| s.percentage), Some(100));
+    }
+
+    #[test]
+    fn alternating_levels_never_replace_confirmed_value() {
+        let mut filter = BatteryStatusFilter::new();
+        assert!(filter.observe(status(30, false)).is_some());
+        for _ in 0..4 {
+            assert!(filter.observe(status(20, false)).is_none());
+            assert!(filter.observe(status(30, false)).is_none());
+        }
+        assert_eq!(filter.confirmed().map(|s| s.percentage), Some(30));
+    }
+
+    #[test]
+    fn stable_change_is_confirmed_on_second_reading() {
+        let mut filter = BatteryStatusFilter::new();
+        assert!(filter.observe(status(30, false)).is_some());
+        assert!(filter.observe(status(20, false)).is_none());
+        let out = filter.observe(status(20, false));
+        assert_eq!(out.map(|s| s.percentage), Some(20));
+    }
+
+    #[test]
+    fn charging_change_needs_confirmation_too() {
+        let mut filter = BatteryStatusFilter::new();
+        assert!(filter.observe(status(90, false)).is_some());
+        assert!(filter.observe(status(90, true)).is_none());
+        let out = filter.observe(status(90, true));
+        assert_eq!(out.map(|s| s.is_charging), Some(true));
     }
 }
